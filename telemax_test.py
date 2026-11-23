@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.7 regression tests. Run: python -m unittest -v telemax_test.
+"""Telemax 3.5.8 regression tests. Run: python -m unittest -v telemax_test.
 
 The core suite uses temporary SQLite databases, mocked external APIs and loopback
 HTTP only. No MAX or Telegram credentials are read. Optional SDK contract tests
@@ -2202,6 +2202,31 @@ class Additional352Tests(BridgeFixture):
         self.assertEqual(diagnostic['original_message'], message)
 
 
+class Release358SchedulerTests(unittest.TestCase):
+    def test_network_failure_after_old_success_waits_an_hour(self):
+        now = 1_000_000.0
+        state = {"checked_at": now - 172800, "attempted_at": now - 27,
+                 "error": "OSError", "latest": "2.5.0"}
+        self.assertEqual(app.pymax_update_delay(state, 86400, now), 3573)
+        self.assertEqual(app.pymax_update_delay(state, 86400, now + 3573), 0)
+
+    def test_success_restores_daily_interval_and_drops_failure_backoff(self):
+        now = 1_000_000.0
+        good = {"checked_at": now - 60, "error": ""}
+        self.assertEqual(app.pymax_update_delay(good, 86400, now), 86340)
+        self.assertEqual(app.pymax_update_delay(good, 86400, now + 86400), 0)
+
+    def test_invalid_or_future_timestamps_are_bounded(self):
+        now = 1_000_000.0
+        self.assertEqual(app.pymax_update_delay({}, 86400, now), 0)
+        self.assertEqual(app.pymax_update_delay(
+            {"attempted_at": float("inf"), "error": "OSError"}, 86400, now), 0)
+        self.assertEqual(app.pymax_update_delay(
+            {"checked_at": "bad", "error": ""}, 86400, now), 0)
+        self.assertEqual(app.pymax_update_delay(
+            {"attempted_at": now + 9999, "error": "OSError"}, 86400, now), 3600)
+
+
 class Release353UnitTests(unittest.TestCase):
     def test_control_add_has_human_label(self):
         self.assertEqual(app.control_text({"event": "add"}), "Добавление пользователя в группу")
@@ -2377,6 +2402,44 @@ class Release353Tests(BridgeFixture):
         self.client.send_message.side_effect = FakeUploadError("upload failed")
         with self.assertRaises(Retry):
             await self.bridge.send_max(job, data)
+
+    async def test_pymax_failure_keeps_last_success_but_records_new_attempt(self):
+        old_success = time.time() - 48 * 3600
+        await self.store.set_meta("pymax_update_state",
+                                  jdump({"checked_at": old_success, "error": ""}))
+        self.bridge.external_json = AsyncMock(side_effect=OSError("offline"))
+        result = await self.bridge.check_pymax_update()
+        self.assertEqual(result["error"], "OSError")
+        self.assertEqual(result["checked_at"], old_success)
+        self.assertGreaterEqual(result["attempted_at"], old_success + 3600)
+        self.assertEqual(self.bridge.external_json.await_count, 1)
+        self.assertGreater(app.pymax_update_delay(result, 86400, time.time()), 3500)
+
+    async def test_pymax_monitor_does_not_spin_after_failed_check(self):
+        self.bridge.cfg = dataclasses.replace(
+            self.cfg, pymax_update_check=True, pymax_update_hours=24)
+        old_success = time.time() - 48 * 3600
+        await self.store.set_meta("pymax_update_state",
+                                  jdump({"checked_at": old_success, "error": ""}))
+        first_attempt = asyncio.Event()
+
+        async def failed_fetch():
+            state = {"checked_at": old_success, "attempted_at": time.time(),
+                     "error": "OSError"}
+            await self.store.set_meta("pymax_update_state", jdump(state))
+            first_attempt.set()
+            return state
+
+        self.bridge.check_pymax_update = AsyncMock(side_effect=failed_fetch)
+        task = asyncio.create_task(self.bridge.update_monitor())
+        try:
+            await asyncio.wait_for(first_attempt.wait(), 2)
+            # A stale checked_at used to produce hundreds of calls per second.
+            await asyncio.sleep(0.08)
+            self.assertEqual(self.bridge.check_pymax_update.await_count, 1)
+        finally:
+            self.bridge.stop.set()
+            await asyncio.wait_for(task, 2)
 
     async def test_pymax_important_update_alert_is_once_per_version(self):
         major, minor, patch_number = app.semver(app.SDK_VERSION)

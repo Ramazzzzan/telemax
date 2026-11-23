@@ -2,7 +2,7 @@
 
 Telemax — self-hosted MAX ↔ Telegram bridge for a personal MAX account, based on [PyMax](https://github.com/MaxApiTeam/PyMax).
 
-Current release: **3.5.7**  
+Current release: **3.5.8**  
 Database schema: **351**  
 Pinned SDK: **maxapi-python==2.5.0**
 
@@ -217,7 +217,11 @@ The defaults are suitable for the current installation unless there is a concret
 "PYMAX_UPDATE_CHECK_HOURS": 24
 ```
 
-Telemax periodically checks for a newer PyMax version.
+Telemax periodically checks for a newer PyMax version. After a network/API
+failure the next attempt is delayed by one hour (or the configured interval,
+whichever is shorter), measured from the **failed attempt**, even when the
+last successful check was much earlier. This prevents log/SQLite retry storms
+during WAN3 or Telegram SOCKS5 outages.
 
 It does **not** install or upgrade PyMax automatically.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.7 — MAX <-> Telegram bridge.
+"""Telemax 3.5.8 — MAX <-> Telegram bridge.
 
 Python 3.10+; maxapi-python==2.5.0; curl; Linux.
 Configure constants.json, run --init once, then start normally.
@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
-VERSION = "3.5.7"
+VERSION = "3.5.8"
 SCHEMA_VERSION = "351"  # Storage format, not application release number.
 UPGRADE_SCHEMAS = {"3", "350"}
 SDK_VERSION = "2.5.0"
@@ -188,6 +188,23 @@ def classify_pymax_update(installed: str, latest: str, evidence: str = "") -> tu
     # A normal minor/patch release without strong evidence is visible in /status,
     # but intentionally does not generate an alert.
     return bool(reasons), list(dict.fromkeys(reasons))
+
+
+
+def pymax_update_delay(state: dict, interval_seconds: int, current_time: float) -> float:
+    """Schedule PyMax checks from their most recent result, not an older success."""
+    failed = bool(state.get("error"))
+    # Failure records retain checked_at from a previous success. Only the newer
+    # attempted_at governs the retry window; otherwise a stale success spins.
+    key = "attempted_at" if failed else "checked_at"
+    try:
+        stamp = float(state.get(key) or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+    if not math.isfinite(stamp) or stamp <= 0:
+        return 0.0
+    delay = min(interval_seconds, 3600) if failed else interval_seconds
+    return max(0.0, delay - max(0.0, current_time - stamp))
 
 
 def control_text(attachment: dict) -> str:
@@ -2750,10 +2767,9 @@ class Bridge:
         interval = self.cfg.pymax_update_hours * 3600
         while not self.stop.is_set():
             state = payload_object(await self.store.meta("pymax_update_state", "{}"))
-            stamp = float(state.get("checked_at") or state.get("attempted_at") or 0)
-            # Successful checks are daily; a failed network check may retry after one hour.
-            wait_for = interval if state.get("checked_at") else min(interval, 3600)
-            remaining = max(0.0, wait_for - (time.time() - stamp)) if stamp else 0.0
+            # Old successful checked_at may remain in state after a failed fetch.
+            # Calculate backoff from attempted_at when error is set, otherwise from checked_at.
+            remaining = pymax_update_delay(state, interval, time.time())
             if remaining:
                 try:
                     await asyncio.wait_for(self.stop.wait(), timeout=remaining)
