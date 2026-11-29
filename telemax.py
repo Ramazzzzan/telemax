@@ -3076,7 +3076,7 @@ class Bridge:
                 path.unlink(missing_ok=True)
 
     async def notify_dlq_count(self, count: int):
-        if not self.cfg.ntfy:
+        if not self.cfg.ntfy and os.environ.get("HTPC_APP_EVENTS") != "1":
             return
         saved = await self.store.meta("ntfy_dlq_count", "")
         previous_count = number(saved) if saved != "" else None
@@ -3092,6 +3092,28 @@ class Bridge:
             await self.store.set_meta("ntfy_dlq_count", count)
 
     async def push(self, text: str) -> bool:
+        # HTPC_APP_EVENTS_V1: opt-in operational transport, not message delivery.
+        if os.environ.get("HTPC_APP_EVENTS") == "1":
+            try:
+                import importlib.util
+                import stat
+                module = getattr(self, "_htpc_event_client", None)
+                if module is None:
+                    path = Path("/usr/local/libexec/htpc-app-events.py")
+                    st = path.lstat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                        raise RuntimeError("Unsafe local event client")
+                    spec = importlib.util.spec_from_file_location("_telemax_htpc_events", path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    if module.VERSION != "1.1.0":
+                        raise RuntimeError("Unsupported local event client")
+                    self._htpc_event_client = module
+                await asyncio.to_thread(module.telemax_notice, text)
+                return True  # local durable admission, NOT ntfy/phone delivery
+            except Exception as exc:
+                LOG.warning("Local operational outbox unavailable (%s); no direct fallback", type(exc).__name__)
+                return False
         if not self.cfg.ntfy:
             return False
         try:
