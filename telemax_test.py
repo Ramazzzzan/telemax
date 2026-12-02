@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.8 regression tests. Run: python -m unittest -v telemax_test.
+"""Telemax 3.5.9 regression tests. Run: python -m unittest -v telemax_test.
 
 The core suite uses temporary SQLite databases, mocked external APIs and loopback
 HTTP only. No MAX or Telegram credentials are read. Optional SDK contract tests
@@ -2490,6 +2490,104 @@ class Config352Tests(unittest.TestCase):
             cfg=Config.load(p)
             self.assertFalse(cfg.media_ipv4_only)
             self.assertEqual(cfg.blocked_ipv6_prefixes, ('2001:4860:abcd::/96',))
+
+
+class MaxFileTLS359Tests(BridgeFixture):
+    def make_ca(self):
+        path = self.cfg.root / "certs" / "max-file-root-ca.pem"
+        path.parent.mkdir(exist_ok=True)
+        der = b"fixture-root"
+        pem = b"-----BEGIN CERTIFICATE-----\n" + app.base64.b64encode(der) + b"\n-----END CERTIFICATE-----\n"
+        path.write_bytes(pem)
+        pin = patch.object(app, "MAX_FILE_CA_SHA256", app.hashlib.sha256(der).hexdigest())
+        pin.start()
+        self.addCleanup(pin.stop)
+        return path, pem
+
+    async def test_pinned_ca_is_optional_and_tls_diagnostic_has_no_url(self):
+        calls = []
+        async def fake(options, timeout, destination=None, limit=None):
+            calls.append(dict(options))
+            destination.write_bytes(b"partial")
+            return 60, b"", 7
+        downloader = Downloads(self.cfg, NS(run=fake, base=Curl.base))
+        with patch.object(app, "public_resolve", AsyncMock(return_value=("fd2.oneme.ru", "155.212.205.250"))):
+            with self.assertRaises(Retry) as cm:
+                await downloader.fetch("https://fd2.oneme.ru/file?secret=abc", self.cfg.media / "test.bin")
+        self.assertIn("curl 60", str(cm.exception))
+        self.assertIn("fd2.oneme.ru (155.212.205.250)", str(cm.exception))
+        self.assertIn("pinned CA not installed", str(cm.exception))
+        self.assertNotIn("secret", str(cm.exception))
+        self.assertNotIn("cacert", calls[0])
+        self.assertFalse(list(self.cfg.media.iterdir()))
+
+    async def test_pinned_ca_exact_host_only_per_redirect_and_not_telegram(self):
+        ca, _ = self.make_ca()
+        self.assertEqual(app.max_file_ca_path(self.cfg.root, "fd2.oneme.ru"), ca)
+        for host in ("i.oneme.ru", "fd.oneme.ru", "fd2.oneme.ru.evil.test", "api.telegram.org"):
+            self.assertIsNone(app.max_file_ca_path(self.cfg.root, host))
+        calls = []
+        async def fake(options, timeout, destination=None, limit=None):
+            opts = dict(options)
+            calls.append(opts)
+            destination.write_bytes(b"abc")
+            if len(calls) == 1:
+                header = "HTTP/1.1 302 Found\r\nLocation: https://cdn.example.test/file\r\n\r\n"
+            else:
+                header = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+            Path(opts["dump-header"]).write_text(header)
+            return 0, b"", 3
+        downloader = Downloads(self.cfg, NS(run=fake, base=Curl.base))
+        resolver = AsyncMock(side_effect=[("fd2.oneme.ru", "155.212.205.250"), ("cdn.example.test", "8.8.8.8")])
+        with patch.object(app, "public_resolve", resolver):
+            await downloader.fetch("https://fd2.oneme.ru/file", self.cfg.media / "max.bin")
+            await downloader.fetch("https://api.telegram.org/file/bot123:test/x", self.cfg.media / "tg.bin", telegram=True)
+        self.assertEqual(calls[0]["cacert"], str(ca))
+        self.assertEqual(calls[0]["resolve"], "fd2.oneme.ru:443:155.212.205.250")
+        self.assertNotIn("cacert", calls[1])
+        self.assertNotIn("cacert", calls[2])
+        self.assertEqual(calls[2]["proxy"], self.cfg.proxy)
+        self.assertEqual(resolver.await_count, 2)
+        for opts in calls:
+            self.assertNotIn("insecure", opts)
+
+    async def test_invalid_or_multiple_ca_certificates_fail_closed(self):
+        path, pem = self.make_ca()
+        for bad in (b"junk", pem * 2, pem.replace(app.base64.b64encode(b"fixture-root"), app.base64.b64encode(b"wrong")), pem + b" " * 17000):
+            with self.subTest(length=len(bad)):
+                path.write_bytes(bad)
+                with self.assertRaises(Permanent):
+                    app.max_file_ca_path(self.cfg.root, "fd2.oneme.ru")
+        path.unlink()
+        target = self.cfg.root / "other.pem"
+        target.write_bytes(pem)
+        path.symlink_to(target)
+        with self.assertRaises(Permanent):
+            app.max_file_ca_path(self.cfg.root, "fd2.oneme.ru")
+
+    async def test_retry_dlq_reports_actual_state_without_forcing(self):
+        pending = await self.job("to_tg", {"text": "x"})
+        await self.store.fail(pending, Retry("TLS", 300))
+        done = await self.job("max_in", {"id": 1})
+        await self.store.finish(done)
+        unknown = await self.job("mirror_tg", {"text": "y"})
+        await self.store.fail(unknown, Uncertain("timeout"))
+        for target, label, force in ((pending["id"], "pending", False),
+                                      (done["id"], "done", False),
+                                      (unknown["id"], "uncertain", True),
+                                      (99999999, "не найдена", False)):
+            data = {"message": self.tgmsg(f"/retry_dlq {target}")}
+            command = await self.job("command", data)
+            await self.bridge.execute_command(command, data)
+            rows = await self.store.read("SELECT payload FROM tm_jobs WHERE key=?", (command["key"] + "/notice/0",))
+            msg = json.loads(rows[0]["payload"])["text"]
+            self.assertIn("Возвращено в очередь: 0", msg)
+            self.assertIn(label, msg)
+            self.assertEqual("force" in msg, force)
+            if label == "pending":
+                self.assertIn("Следующая попытка:", msg)
+        self.assertEqual((await self.state(pending))["state"], "pending")
+        self.assertEqual((await self.state(unknown))["state"], "uncertain")
 
 
 if __name__ == "__main__":

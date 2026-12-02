@@ -2,7 +2,7 @@
 
 Telemax — self-hosted MAX ↔ Telegram bridge for a personal MAX account, based on [PyMax](https://github.com/MaxApiTeam/PyMax).
 
-Current release: **3.5.8**  
+Current release: **3.5.9**  
 Database schema: **351**  
 Pinned SDK: **maxapi-python==2.5.0**
 
@@ -536,6 +536,10 @@ For a first installation, migration or manual recovery see `deployment.md`.
 - SQLite/inbox/error dumps may contain private conversations.
 - Telegram API traffic uses the configured SOCKS5 proxy.
 - MAX media downloads use SSRF protections and conservative network filtering.
+- Optional, fingerprint-pinned Russian Trusted Root CA in `certs/max-file-root-ca.pem`
+  is used only for direct HTTPS requests to the exact MAX file CDN host `fd2.oneme.ru`.
+  It is never installed system-wide, inherited across unrelated redirects, or used
+  for Telegram/PyMax. See the 3.5.9 section of `deployment.md` before opting in.
 - The PyMax dependency is deliberately pinned.
 - Do not run two Telemax instances or two Telegram `getUpdates` consumers with the same bot token.
 - Before forcing an `uncertain` DLQ job, verify whether the recipient already received the message.

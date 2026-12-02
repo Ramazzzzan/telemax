@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.8 — MAX <-> Telegram bridge.
+"""Telemax 3.5.9 — MAX <-> Telegram bridge.
 
 Python 3.10+; maxapi-python==2.5.0; curl; Linux.
 Configure constants.json, run --init once, then start normally.
@@ -51,7 +51,9 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
-VERSION = "3.5.8"
+VERSION = "3.5.9"
+MAX_FILE_CA_HOST = "fd2.oneme.ru"
+MAX_FILE_CA_SHA256 = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 SCHEMA_VERSION = "351"  # Storage format, not application release number.
 UPGRADE_SCHEMAS = {"3", "350"}
 SDK_VERSION = "2.5.0"
@@ -1451,6 +1453,31 @@ def parse_headers(raw: str) -> tuple[int, dict[str, str]]:
     return code, headers
 
 
+def max_file_ca_path(root: Path, host: str) -> Path | None:
+    """Opt-in trust for the exact MAX file CDN, never for other redirect hops."""
+    if host != MAX_FILE_CA_HOST:
+        return None
+    path = root / "certs" / "max-file-root-ca.pem"
+    if path.parent.is_symlink() or path.is_symlink():
+        raise Permanent("MAX file CDN CA path must not be a symlink")
+    if not path.exists():
+        return None
+    try:
+        if not path.is_file():
+            raise ValueError("Not a regular file")
+        with path.open("rb") as cert:
+            pem = cert.read(16385)
+        match = re.fullmatch(rb"\s*-----BEGIN CERTIFICATE-----\s+([A-Za-z0-9+/=\r\n]+)\s+-----END CERTIFICATE-----\s*", pem)
+        if len(pem) > 16384 or not match:
+            raise ValueError("Expected exactly one PEM certificate")
+        der = base64.b64decode(re.sub(rb"\s+", b"", match[1]), validate=True)
+        if hashlib.sha256(der).hexdigest() != MAX_FILE_CA_SHA256:
+            raise ValueError("Unexpected SHA-256 fingerprint")
+    except (OSError, ValueError) as exc:
+        raise Permanent("Invalid MAX file CDN CA; install the verified root in certs/max-file-root-ca.pem") from exc
+    return path
+
+
 class Downloads:
     def __init__(self, cfg: Config, curl: Curl):
         self.cfg, self.curl = cfg, curl
@@ -1510,6 +1537,8 @@ class Downloads:
                     head = path.with_name(path.name + "." + uuid.uuid4().hex + ".headers")
                     try:
                         opts = self.curl.base(url, 300, self.cfg.proxy if telegram else None)
+                        cafile = None
+                        host, address = "api.telegram.org", None
                         if telegram:
                             if urlsplit(url).hostname != "api.telegram.org":
                                 raise Permanent("Unexpected Telegram file host")
@@ -1517,12 +1546,23 @@ class Downloads:
                             host, address = await public_resolve(url, ipv4_only=self.cfg.media_ipv4_only,
                                                                  extra_prefixes=self.cfg.blocked_ipv6_prefixes)
                             opts.append(("resolve", f"{host}:443:{address}"))
+                            # Re-evaluated for each validated redirect; never propagated
+                            # to arbitrary MAX URLs or Telegram/proxied requests.
+                            cafile = max_file_ca_path(self.cfg.root, host)
+                            if cafile is not None:
+                                opts.append(("cacert", str(cafile)))
                         opts.extend([("dump-header", str(head)), ("user-agent", f"Telemax/{VERSION}")])
                         try:
                             rc, _, size = await self.curl.run(opts, 300, part, limit)
                         except (OSError, asyncio.TimeoutError) as exc:
                             raise Retry("Media transfer interrupted; partial file discarded") from exc
                         if rc:
+                            if rc == 60:
+                                endpoint = f"{host} ({address})" if address else host
+                                hint = ("; pinned CA not installed" if not telegram and
+                                        host == MAX_FILE_CA_HOST and cafile is None else "")
+                                raise Retry(f"Download failed (curl 60); TLS certificate verification failed "
+                                            f"for {endpoint}{hint}; partial file discarded")
                             raise Retry(f"Download failed (curl {rc}); partial file discarded")
                         status, headers = parse_headers(head.read_text(encoding="iso-8859-1"))
                         if 300 <= status < 400 and headers.get("location"):
@@ -1743,6 +1783,31 @@ class Inbox:
         fsync_dir(directory)
         fsync_dir(self.cfg.inbox)
         LOG.error("Inbox event quarantined, NOT discarded: %s", path.name)
+
+
+def dlq_retry_response(c, values, count):
+    response = f"Возвращено в очередь: {count}."
+    if count:
+        if len(values) == 2:
+            response += " Принудительный повтор: возможен дубль."
+        return response
+    if not values:
+        if c.execute("SELECT 1 FROM tm_jobs WHERE state='uncertain' LIMIT 1").fetchone():
+            response += " Неопределённые отправки требуют /retry_dlq ID force; возможен дубль."
+        else:
+            response += " Нет задач в состоянии dead."
+        return response
+    row = c.execute("SELECT state,attempts,next_at FROM tm_jobs WHERE id=?", (int(values[0]),)).fetchone()
+    if not row:
+        return response + f" Задача #{values[0]} не найдена."
+    state, attempts, next_at = row
+    response += f" Задача #{values[0]}: {state}, попыток: {attempts}."
+    if state == "pending":
+        when = datetime.fromtimestamp(next_at).astimezone().isoformat(timespec="seconds") if next_at > time.time() else "готова к выполнению"
+        response += f" Следующая попытка: {when}."
+    elif state == "uncertain":
+        response += " Проверьте доставку перед /retry_dlq ID force; возможен дубль."
+    return response
 
 
 class Bridge:
@@ -2652,7 +2717,7 @@ class Bridge:
                     else:
                         states = "('dead','uncertain')" if len(values) == 2 else "('dead')"
                         count = c.execute(f"UPDATE tm_jobs SET state='pending',phase='',attempts=0,next_at=0,error='',retry_since=0,updated=? WHERE id=? AND state IN {states}", (time.time(), int(values[0]))).rowcount
-                    response = f"Возвращено в очередь: {count}. Неопределённые отправки требуют /retry_dlq ID force; возможен дубль."
+                    response = dlq_retry_response(c, values, count)
                 for i, (k, r, p) in enumerate(self.notice_specs(response, thread)):
                     self.store.insert(c, f"{job['key']}/notice/{i}", k, r, p)
                 self.store.finish_in_tx(c, job)
