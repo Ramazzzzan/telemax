@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.9 regression tests. Run: python -m unittest -v telemax_test.
+"""Telemax 3.5.10 regression tests. Run: python -m unittest -v telemax_test.
 
 The core suite uses temporary SQLite databases, mocked external APIs and loopback
 HTTP only. No MAX or Telegram credentials are read. Optional SDK contract tests
@@ -2492,7 +2492,7 @@ class Config352Tests(unittest.TestCase):
             self.assertEqual(cfg.blocked_ipv6_prefixes, ('2001:4860:abcd::/96',))
 
 
-class MaxFileTLS359Tests(BridgeFixture):
+class MaxFileTLS3510Tests(BridgeFixture):
     def make_ca(self):
         path = self.cfg.root / "certs" / "max-file-root-ca.pem"
         path.parent.mkdir(exist_ok=True)
@@ -2521,35 +2521,113 @@ class MaxFileTLS359Tests(BridgeFixture):
         self.assertNotIn("cacert", calls[0])
         self.assertFalse(list(self.cfg.media.iterdir()))
 
-    async def test_pinned_ca_exact_host_only_per_redirect_and_not_telegram(self):
+    async def test_ca_domain_boundaries(self):
         ca, _ = self.make_ca()
-        self.assertEqual(app.max_file_ca_path(self.cfg.root, "fd2.oneme.ru"), ca)
-        for host in ("i.oneme.ru", "fd.oneme.ru", "fd2.oneme.ru.evil.test", "api.telegram.org"):
-            self.assertIsNone(app.max_file_ca_path(self.cfg.root, host))
-        calls = []
+        for host in ("fd2.oneme.ru", "i.oneme.ru", "fd.oneme.ru",
+                     "new.cdn.oneme.ru", "CDN.ONEME.RU."):
+            with self.subTest(host=host):
+                self.assertEqual(app.max_file_ca_path(self.cfg.root, host), ca)
+        for host in ("oneme.ru", "evil-oneme.ru", "oneme.ru.evil.test",
+                     "fd2.oneme.ru.evil.test", "api.telegram.org", ".oneme.ru",
+                     "a..oneme.ru", "-a.oneme.ru", "a-.oneme.ru", "a.oneme.ru..",
+                     "a" * 64 + ".oneme.ru"):
+            with self.subTest(host=host):
+                self.assertIsNone(app.max_file_ca_path(self.cfg.root, host))
+
+    def mock_downloads(self, outcomes, calls):
+        outcomes = iter(outcomes)
         async def fake(options, timeout, destination=None, limit=None):
             opts = dict(options)
             calls.append(opts)
+            self.assertFalse(destination.exists())
+            head = Path(opts["dump-header"])
+            self.assertFalse(head.exists())
+            rc, header = next(outcomes)
             destination.write_bytes(b"abc")
-            if len(calls) == 1:
-                header = "HTTP/1.1 302 Found\r\nLocation: https://cdn.example.test/file\r\n\r\n"
-            else:
-                header = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
-            Path(opts["dump-header"]).write_text(header)
-            return 0, b"", 3
-        downloader = Downloads(self.cfg, NS(run=fake, base=Curl.base))
-        resolver = AsyncMock(side_effect=[("fd2.oneme.ru", "155.212.205.250"), ("cdn.example.test", "8.8.8.8")])
+            head.write_text(header)
+            return rc, b"", 3
+        return Downloads(self.cfg, NS(run=fake, base=Curl.base))
+
+    async def test_system_ca_is_first_choice_for_ordinary_photos(self):
+        self.make_ca()
+        calls = []
+        downloads = self.mock_downloads([
+            (0, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+        ], calls)
+        with patch.object(app, "public_resolve", AsyncMock(return_value=("i.oneme.ru", "8.8.8.8"))):
+            path = await downloads.fetch("https://i.oneme.ru/photo", self.cfg.media / "photo.jpg", media_type="photo")
+        self.assertEqual(path.read_bytes(), b"abc")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("cacert", calls[0])
+
+    async def test_pinned_ca_is_fallback_for_each_eligible_redirect_only(self):
+        ca, _ = self.make_ca()
+        calls = []
+        downloads = self.mock_downloads([
+            (60, ""),
+            (0, "HTTP/1.1 302 Found\r\nLocation: https://next.oneme.ru/file\r\n\r\n"),
+            (60, ""),
+            (0, "HTTP/1.1 302 Found\r\nLocation: https://cdn.example.test/file\r\n\r\n"),
+            (0, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+        ], calls)
+        resolver = AsyncMock(side_effect=[("fd3.oneme.ru", "8.8.8.8"),
+                                         ("next.oneme.ru", "8.8.4.4"),
+                                         ("cdn.example.test", "1.1.1.1")])
         with patch.object(app, "public_resolve", resolver):
-            await downloader.fetch("https://fd2.oneme.ru/file", self.cfg.media / "max.bin")
-            await downloader.fetch("https://api.telegram.org/file/bot123:test/x", self.cfg.media / "tg.bin", telegram=True)
-        self.assertEqual(calls[0]["cacert"], str(ca))
-        self.assertEqual(calls[0]["resolve"], "fd2.oneme.ru:443:155.212.205.250")
-        self.assertNotIn("cacert", calls[1])
-        self.assertNotIn("cacert", calls[2])
-        self.assertEqual(calls[2]["proxy"], self.cfg.proxy)
-        self.assertEqual(resolver.await_count, 2)
+            path = await downloads.fetch("https://fd3.oneme.ru/file", self.cfg.media / "max.bin")
+        self.assertEqual(path.read_bytes(), b"abc")
+        self.assertEqual([o.get("cacert") for o in calls], [None, str(ca), None, str(ca), None])
+        self.assertEqual([o["resolve"] for o in calls], ["fd3.oneme.ru:443:8.8.8.8"] * 2 +
+                         ["next.oneme.ru:443:8.8.4.4"] * 2 + ["cdn.example.test:443:1.1.1.1"])
+        self.assertEqual(resolver.await_count, 3)
+        self.assertEqual(list(self.cfg.media.iterdir()), [path])
         for opts in calls:
+            self.assertEqual(opts["proxy"], "")
             self.assertNotIn("insecure", opts)
+
+    async def test_no_fallback_for_external_hosts_telegram_or_non_tls_errors(self):
+        self.make_ca()
+        cases = [
+            ("fd3.oneme.ru.evil.test", 60, False),
+            ("oneme.ru", 60, False),
+            ("api.telegram.org", 60, True),
+            ("fd3.oneme.ru", 28, False),
+        ]
+        for host, rc, telegram in cases:
+            with self.subTest(host=host, rc=rc, telegram=telegram):
+                calls = []
+                downloads = self.mock_downloads([(rc, "")], calls)
+                with patch.object(app, "public_resolve", AsyncMock(return_value=(host, "8.8.8.8"))) as resolver:
+                    with self.assertRaises(Retry):
+                        await downloads.fetch(f"https://{host}/file", self.cfg.media / "out.bin", telegram=telegram)
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("cacert", calls[0])
+                self.assertEqual(resolver.await_count, 0 if telegram else 1)
+                self.assertEqual(calls[0]["proxy"], self.cfg.proxy if telegram else "")
+                self.assertFalse(list(self.cfg.media.iterdir()))
+
+    async def test_second_tls_failure_is_bounded_and_secret_free(self):
+        ca, _ = self.make_ca()
+        calls = []
+        downloads = self.mock_downloads([(60, ""), (60, "")], calls)
+        with patch.object(app, "public_resolve", AsyncMock(return_value=("fd3.oneme.ru", "8.8.8.8"))):
+            with self.assertRaisesRegex(Retry, "pinned CA verification also failed") as cm:
+                await downloads.fetch("https://fd3.oneme.ru/file?token=secret", self.cfg.media / "out.bin")
+        self.assertNotIn("secret", str(cm.exception))
+        self.assertEqual([o.get("cacert") for o in calls], [None, str(ca)])
+        self.assertFalse(list(self.cfg.media.iterdir()))
+
+    async def test_bad_ca_is_never_passed_to_curl(self):
+        ca, _ = self.make_ca()
+        ca.write_bytes(b"invalid")
+        calls = []
+        downloads = self.mock_downloads([(60, "")], calls)
+        with patch.object(app, "public_resolve", AsyncMock(return_value=("fd3.oneme.ru", "8.8.8.8"))):
+            with self.assertRaises(Permanent):
+                await downloads.fetch("https://fd3.oneme.ru/file", self.cfg.media / "out.bin")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("cacert", calls[0])
+        self.assertFalse(list(self.cfg.media.iterdir()))
 
     async def test_invalid_or_multiple_ca_certificates_fail_closed(self):
         path, pem = self.make_ca()

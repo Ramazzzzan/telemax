@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.9 — MAX <-> Telegram bridge.
+"""Telemax 3.5.10 — MAX <-> Telegram bridge.
 
 Python 3.10+; maxapi-python==2.5.0; curl; Linux.
 Configure constants.json, run --init once, then start normally.
@@ -51,8 +51,8 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
-VERSION = "3.5.9"
-MAX_FILE_CA_HOST = "fd2.oneme.ru"
+VERSION = "3.5.10"
+MAX_FILE_CA_DOMAIN = "oneme.ru"
 MAX_FILE_CA_SHA256 = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 SCHEMA_VERSION = "351"  # Storage format, not application release number.
 UPGRADE_SCHEMAS = {"3", "350"}
@@ -1453,9 +1453,17 @@ def parse_headers(raw: str) -> tuple[int, dict[str, str]]:
     return code, headers
 
 
+def max_file_ca_host_allowed(host: str) -> bool:
+    """Match DNS subdomains, not the apex or lookalike/suffix-attack hosts."""
+    host = host.lower().removesuffix(".")
+    return len(host) <= 253 and re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+" + re.escape(MAX_FILE_CA_DOMAIN), host
+    ) is not None
+
+
 def max_file_ca_path(root: Path, host: str) -> Path | None:
-    """Opt-in trust for the exact MAX file CDN, never for other redirect hops."""
-    if host != MAX_FILE_CA_HOST:
+    """Opt-in trust for MAX media subdomains, scoped to a validated redirect hop."""
+    if not max_file_ca_host_allowed(host):
         return None
     path = root / "certs" / "max-file-root-ca.pem"
     if path.parent.is_symlink() or path.is_symlink():
@@ -1546,21 +1554,28 @@ class Downloads:
                             host, address = await public_resolve(url, ipv4_only=self.cfg.media_ipv4_only,
                                                                  extra_prefixes=self.cfg.blocked_ipv6_prefixes)
                             opts.append(("resolve", f"{host}:443:{address}"))
-                            # Re-evaluated for each validated redirect; never propagated
-                            # to arbitrary MAX URLs or Telegram/proxied requests.
-                            cafile = max_file_ca_path(self.cfg.root, host)
-                            if cafile is not None:
-                                opts.append(("cacert", str(cafile)))
                         opts.extend([("dump-header", str(head)), ("user-agent", f"Telemax/{VERSION}")])
                         try:
                             rc, _, size = await self.curl.run(opts, 300, part, limit)
+                            # Keep system trust as the first choice, including for oneme.ru
+                            # media subdomains with publicly trusted certificates. Only a
+                            # TLS verification failure can trigger the scoped extra CA.
+                            if rc == 60 and not telegram and max_file_ca_host_allowed(host):
+                                cafile = max_file_ca_path(self.cfg.root, host)
+                                if cafile is not None:
+                                    part.unlink(missing_ok=True)
+                                    head.unlink(missing_ok=True)
+                                    rc, _, size = await self.curl.run(
+                                        opts + [("cacert", str(cafile))], 300, part, limit)
                         except (OSError, asyncio.TimeoutError) as exc:
                             raise Retry("Media transfer interrupted; partial file discarded") from exc
                         if rc:
                             if rc == 60:
                                 endpoint = f"{host} ({address})" if address else host
-                                hint = ("; pinned CA not installed" if not telegram and
-                                        host == MAX_FILE_CA_HOST and cafile is None else "")
+                                hint = ""
+                                if not telegram and max_file_ca_host_allowed(host):
+                                    hint = ("; pinned CA verification also failed" if cafile is not None
+                                            else "; pinned CA not installed")
                                 raise Retry(f"Download failed (curl 60); TLS certificate verification failed "
                                             f"for {endpoint}{hint}; partial file discarded")
                             raise Retry(f"Download failed (curl {rc}); partial file discarded")
