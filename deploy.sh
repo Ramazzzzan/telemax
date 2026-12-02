@@ -29,6 +29,10 @@ command -v python3 >/dev/null || die 'python3 is required'
 command -v sqlite3 >/dev/null || die 'sqlite3 is required'
 command -v curl >/dev/null || die 'curl is required'
 command -v sudo >/dev/null || die 'sudo is required'
+[[ -f "$SOURCE_DIR/build_deps.py" && -f "$SOURCE_DIR/build_deps_test.py" ]] || die 'Missing dependency builder/test'
+[[ "$PIP_PROXY" =~ ^socks5h://127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || die 'Expected loopback socks5h WAN3 proxy'
+(( BASH_REMATCH[1] <= 65535 )) || die 'Invalid WAN3 proxy port'
+[[ -r /etc/ssl/certs/ca-certificates.crt ]] || die 'Missing system CA bundle'
 
 cd "$SOURCE_DIR"
 [[ $(git branch --show-current) == main ]] || die 'Expected branch main'
@@ -59,8 +63,9 @@ fi
 # Enforce successful push CI for this commit before doing anything to production.
 # --skip-ci-check is an explicit emergency override; local tests still run.
 if (( ! SKIP_CI )); then
-  RUNS="$(curl --fail --silent --show-error --location --proxy "$PIP_PROXY" \
-    --connect-timeout 15 --max-time 45 \
+  RUNS="$(env -i PATH=/usr/bin:/bin HOME="$HOME" curl -q --fail --silent --show-error --location \
+    --proxy "$PIP_PROXY" --noproxy '' --proto '=https' --proto-redir '=https' \
+    --cacert /etc/ssl/certs/ca-certificates.crt --connect-timeout 15 --max-time 45 \
     -H 'Accept: application/vnd.github+json' \
     -H 'User-Agent: Telemax-deploy' \
     "https://api.github.com/repos/$REPO_SLUG/actions/runs?head_sha=$REV&per_page=30")" \
@@ -112,21 +117,11 @@ restore_on_error() {
 }
 trap restore_on_error EXIT
 
-python3 -m venv "$CANDIDATE"
-# A fresh venv often lacks PySocks; bootstrap its pinned wheel through curl+SOCKS.
-WHEEL="$CANDIDATE/PySocks-1.7.1-py3-none-any.whl"
-curl --fail --location --silent --show-error --proxy "$PIP_PROXY" \
-  --connect-timeout 15 --max-time 90 --retry 2 \
-  'https://files.pythonhosted.org/packages/8d/59/b4572118e098ac8e46e399a1dd0f2d85403ce8bbaad9ec79373ed6badaf9/PySocks-1.7.1-py3-none-any.whl' -o "$WHEEL"
-printf '%s  %s\n' '2725bd0a9925919b9b51739eea5f9e2bae91e83288108a9ad338b2e3a4435ee5' "$WHEEL" | sha256sum --check --status \
-  || die 'PySocks wheel checksum failed'
-"$CANDIDATE/bin/python" -m pip install --disable-pip-version-check --no-index "$WHEEL"
-rm -f "$WHEEL"
-"$CANDIDATE/bin/python" -m pip install --disable-pip-version-check --proxy "$PIP_PROXY" \
-  --timeout 60 --retries 3 "maxapi-python==$SDK"
-"$CANDIDATE/bin/python" -m pip check
-"$CANDIDATE/bin/python" -m compileall -q telemax.py telemax_test.py
-"$CANDIDATE/bin/python" -m unittest -q telemax_test
+env -i PATH=/usr/bin:/bin HOME="$HOME" "$(command -v python3)" -I -m venv "$CANDIDATE"
+say 'Collecting official PyPI wheels through WAN3; no WAN1 fallback.'
+"$CANDIDATE/bin/python" -I "$SOURCE_DIR/build_deps.py" build --sdk "$SDK" --proxy "$PIP_PROXY"
+"$CANDIDATE/bin/python" -m compileall -q telemax.py telemax_test.py build_deps.py build_deps_test.py
+"$CANDIDATE/bin/python" -m unittest -q telemax_test build_deps_test
 "$CANDIDATE/bin/python" telemax.py --config "$PROD_DIR/constants.json" --check-config
 say 'Staging tests and config check: success.'
 

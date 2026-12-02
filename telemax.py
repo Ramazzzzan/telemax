@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.10 — MAX <-> Telegram bridge.
+"""Telemax 3.5.11 — MAX <-> Telegram bridge.
 
 Python 3.10+; maxapi-python==2.5.0; curl; Linux.
 Configure constants.json, run --init once, then start normally.
@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
-VERSION = "3.5.10"
+VERSION = "3.5.11"
 MAX_FILE_CA_DOMAIN = "oneme.ru"
 MAX_FILE_CA_SHA256 = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 SCHEMA_VERSION = "351"  # Storage format, not application release number.

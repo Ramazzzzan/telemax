@@ -2,7 +2,7 @@
 
 Telemax — self-hosted MAX ↔ Telegram bridge for a personal MAX account, based on [PyMax](https://github.com/MaxApiTeam/PyMax).
 
-Current release: **3.5.10**  
+Current release: **3.5.11**  
 Database schema: **351**  
 Pinned SDK: **maxapi-python==2.5.0**
 
@@ -520,6 +520,21 @@ builds a fresh venv with the SDK version pinned by the release, runs unit tests
 and config checks, stops `telemax.service`, backs up the production database
 and code, switches the venv and release files, validates state, then starts the service.
 It restores old code and venv on preflight/start failures.
+
+On HTPC the dependency builder downloads all wheels from official PyPI through
+`TELEMAX_PIP_PROXY` (default `socks5h://127.0.0.1:11080`, WAN3). It ignores inherited
+pip/proxy/CA configuration, restricts Python sockets to that loopback proxy while
+downloading, and installs the collected wheels offline. A failed download never
+falls back to WAN1 or stops the working service. PyMax 2.5.0, PySocks 1.7.1 and pip
+26.3 have reviewed wheel SHA-256 pins; compatible transitive dependencies are
+resolved anew. The deployed venv retains `requirements.installed.txt` and
+`wheels.sha256` (inventory, not a complete reproducible lock).
+
+Read-only dependency audit via the same WAN3 policy:
+
+```bash
+~/telemax/venv/bin/python -I ~/distros/telemax/build_deps.py audit
+```
 
 `--skip-ci-check` bypasses the remote CI gate **only when explicitly requested**;
 it does not skip local tests. The script does not copy or overwrite

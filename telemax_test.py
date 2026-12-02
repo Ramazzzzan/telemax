@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.10 regression tests. Run: python -m unittest -v telemax_test.
+"""Telemax 3.5.11 regression tests. Run: python -m unittest -v telemax_test.
 
 The core suite uses temporary SQLite databases, mocked external APIs and loopback
 HTTP only. No MAX or Telegram credentials are read. Optional SDK contract tests

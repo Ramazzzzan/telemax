@@ -23,13 +23,15 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install pinned PyMax 2.5.0
+      - name: Install pinned build tools and PyMax
         run: |
-          python -m pip install --disable-pip-version-check "maxapi-python==2.5.0"
+          python -m pip install --disable-pip-version-check --only-binary=:all: "pip==26.3" "PySocks==1.7.1" "maxapi-python==2.5.0"
           python -m pip check
       - name: Compile sources
-        run: python -m compileall -q telemax.py telemax_test.py
+        run: |
+          bash -n deploy.sh
+          python -m compileall -q telemax.py telemax_test.py build_deps.py build_deps_test.py
       - name: Run unit tests and real SDK contract tests
         run: |
           python -c 'import importlib.metadata; assert importlib.metadata.version("maxapi-python") == "2.5.0"'
-          python -m unittest -v telemax_test
+          python -m unittest -v telemax_test build_deps_test
