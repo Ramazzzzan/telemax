@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.11 regression tests. Run: python -m unittest -v telemax_test.
+"""Telemax 3.5.12 regression tests. Run: python -m unittest -v telemax_test.
 
 The core suite uses temporary SQLite databases, mocked external APIs and loopback
 HTTP only. No MAX or Telegram credentials are read. Optional SDK contract tests
-are skipped when maxapi-python==2.5.0 is not installed.
+are skipped when maxapi-python==2.5.1 is not installed.
 """
 from __future__ import annotations
 
@@ -1044,11 +1044,86 @@ except importlib.metadata.PackageNotFoundError:
     SDK_PRESENT = False
 
 
+class SavedSessionTests(unittest.TestCase):
+    def test_check_does_not_create_session_or_report_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "session_cache" / "session.db"
+            with self.assertRaises(RuntimeError):
+                app.check_saved_session(root)
+            self.assertFalse(path.parent.exists())
+            path.parent.mkdir()
+            path.write_bytes(b"not sqlite")
+            with self.assertRaises(RuntimeError):
+                app.check_saved_session(root)
+            path.unlink()
+            with sqlite_connection(path) as db:
+                db.execute("CREATE TABLE sessions (token TEXT PRIMARY KEY, device_id TEXT)")
+            with self.assertRaises(RuntimeError):
+                app.check_saved_session(root)
+            with sqlite_connection(path) as db:
+                db.execute("INSERT INTO sessions VALUES ('dummy-secret', ' ')")
+                db.execute("INSERT INTO sessions VALUES ('later', 'device2')")
+            with self.assertRaises(RuntimeError) as err:
+                app.check_saved_session(root)
+            self.assertNotIn("dummy-secret", str(err.exception))
+            with sqlite_connection(path) as db:
+                db.execute("UPDATE sessions SET device_id='device1'")
+            before = path.read_bytes()
+            app.check_saved_session(root)
+            self.assertEqual(before, path.read_bytes())
+
+
+@unittest.skipUnless(SDK_PRESENT, "requires installed PyMax")
+class SavedLoginContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_login_rejections_block_legacy_restart(self):
+        from pymax import ApiError
+        from pymax.protocol import Opcode
+        for reason in ("FAIL_LOGIN_TOKEN", "FAIL_LOGOUT_ALL"):
+            self.assertTrue(app.login_required(ApiError(opcode=Opcode.LOGIN, error=reason)))
+            self.assertTrue(app.login_required(ApiError(opcode=Opcode.LOGIN, message=reason)))
+            self.assertFalse(app.login_required(ApiError(opcode=Opcode.MSG_SEND, error=reason)))
+        self.assertFalse(app.login_required(TimeoutError()))
+        self.assertFalse(app.login_required(ApiError(opcode=Opcode.LOGIN, error="OTHER")))
+        self.assertTrue(app.login_required(app.MissingSession()))
+
+    async def test_login_marker_precedes_shutdown_and_prevents_redeploy(self):
+        from pymax import ApiError
+        from pymax.protocol import Opcode
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            flag = root / ".max-login-required"
+            client = NS(start=AsyncMock(side_effect=TimeoutError()))
+            with self.assertRaises(TimeoutError):
+                await app.start_max(client, root)
+            self.assertFalse(flag.exists())
+            client.start.side_effect = ApiError(opcode=Opcode.LOGIN, error="FAIL_LOGIN_TOKEN")
+            with self.assertRaises(ApiError):
+                await app.start_max(client, root)
+            self.assertEqual(flag.read_bytes(), b"")
+            with self.assertRaisesRegex(RuntimeError, "MAX LOGIN REQUIRED"):
+                app.check_saved_session(root)
+
+    async def test_unattended_login_never_falls_back_to_sms(self):
+        Client, ExtraConfig, _, _ = app.load_sdk()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = NS(root=Path(d), phone="+70000000000")
+            client = app.max_client(cfg, Client, ExtraConfig, interactive=False)
+            self.assertFalse(client.extra_config.relogin)
+            self.assertIsNone(client.extra_config.proxy)
+            self.assertEqual(client.session_name, "session.db")
+            with self.assertRaisesRegex(RuntimeError, "interactively"):
+                await client._auth_flow.authenticate(None)
+            manual = app.max_client(cfg, Client, ExtraConfig, interactive=True)
+            self.assertTrue(manual.extra_config.relogin)
+            self.assertNotIsInstance(manual._auth_flow, app.SavedSessionOnly)
+
+
 @unittest.skipUnless(SDK_PRESENT, "maxapi-python is not installed; SDK checks require the service venv")
 class InstalledSDKTests(unittest.TestCase):
     def test_exact_version_and_media_exports(self):
         client, config, media, _ = app.load_sdk()
-        self.assertEqual(importlib.metadata.version("maxapi-python"), "2.5.0")
+        self.assertEqual(importlib.metadata.version("maxapi-python"), "2.5.1")
         self.assertEqual(set(media), {"photo", "video", "document", "voice", "video_note"})
         self.assertIsNone(config(proxy=None).proxy)
         self.assertTrue(callable(client))
@@ -2790,8 +2865,8 @@ class Mirror355Tests(BridgeFixture):
         self.assertEqual([r["kind"] for r in rows], ["mirror_max", "mirror_tg"])
 
 
-@unittest.skipUnless(SDK_PRESENT, "requires maxapi-python==2.5.0")
-class PyMax250PhotoContractTests(unittest.IsolatedAsyncioTestCase):
+@unittest.skipUnless(SDK_PRESENT, "requires maxapi-python==2.5.1")
+class PyMax251PhotoContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_upload_without_photo_ids_uses_native_photo_token(self):
         """Execute the actual installed PyMax upload code; replace network calls only."""
         from pymax.api.uploads.service import UploadService
@@ -2881,8 +2956,8 @@ class Release357ForwardTests(BridgeFixture):
                 "source_chat_id": 100, "source_message_id": 101})
 
 
-@unittest.skipUnless(SDK_PRESENT, "requires maxapi-python==2.5.0")
-class PyMax250NumericForwardContractTests(unittest.IsolatedAsyncioTestCase):
+@unittest.skipUnless(SDK_PRESENT, "requires maxapi-python==2.5.1")
+class PyMax251NumericForwardContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_forward_wire_message_id_is_integer(self):
         """Capture the real patched SDK invocation before any network activity."""
         app.load_sdk()

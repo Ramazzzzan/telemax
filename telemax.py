@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.11 — MAX <-> Telegram bridge.
+"""Telemax 3.5.12 — MAX <-> Telegram bridge.
 
-Python 3.10+; maxapi-python==2.5.0; curl; Linux.
+Python 3.10+; maxapi-python==2.5.1; curl; Linux.
 Configure constants.json, run --init once, then start normally.
 Existing schema 3 (tm_*) / 350 upgrades in place via --upgrade-db, after stopping
 service and backup. Never reimport legacy queue_v2 rows. Session and routes retained.
@@ -51,12 +51,12 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
-VERSION = "3.5.11"
+VERSION = "3.5.12"
 MAX_FILE_CA_DOMAIN = "oneme.ru"
 MAX_FILE_CA_SHA256 = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 SCHEMA_VERSION = "351"  # Storage format, not application release number.
 UPGRADE_SCHEMAS = {"3", "350"}
-SDK_VERSION = "2.5.0"
+SDK_VERSION = "2.5.1"
 LOG = logging.getLogger("telemax")
 ACTIVE = ("pending", "running", "dead", "uncertain")
 MEDIA_TYPES = {"PHOTO", "VIDEO", "FILE", "AUDIO", "VOICE", "STICKER"}
@@ -1865,6 +1865,8 @@ class Bridge:
             self.max_ready.set()
             self.max_available.set()
             await self.store.set_meta("max_probe_ok", time.time())
+            with contextlib.suppress(OSError):
+                (self.cfg.root / ".max-login-required").unlink(missing_ok=True)
             LOG.info("MAX session ready")
         except Exception as exc:
             self.abort(exc)
@@ -3215,7 +3217,7 @@ class Bridge:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self.stop.set)
-        coros = {"max-client": self.client.start(), "tg-poll": self.polling(),
+        coros = {"max-client": start_max(self.client, self.cfg.root), "tg-poll": self.polling(),
                  "health": self.health(), "watchdog": self.watchdog(), "maintenance": self.maintenance(),
                  "update-monitor": self.update_monitor(),
                  "inbox": self.inbox_worker(), "storage-health": self.storage_health()}
@@ -3276,7 +3278,7 @@ def systemd_notify(message: str):
 
 
 def install_pymax_numeric_forward_compat() -> None:
-    """Work around PyMax 2.5.0 serializing FORWARD link.messageId as a string.
+    """Work around PyMax 2.5.1 serializing FORWARD link.messageId as a string.
 
     MAX returns proto.payload / Expected number for that wire type. Keep PyMax's
     native forward, CID generation and response binding; correct only the wire
@@ -3338,6 +3340,10 @@ async def serve(cfg: Config, client, classes, upload_error_cls=()):
     try:
         await bridge.run()
     except Exception as exc:
+        if login_required(exc):
+            LOG.error("Saved MAX login unavailable. Interactive authorization required.")
+            await bridge.push("Telemax: MAX login required. Start Telemax in a terminal.")
+            raise RuntimeError("Interactive MAX authorization required") from None
         LOG.exception("Telemax stopped after a critical error")
         await bridge.push(f"Telemax stopped: {type(exc).__name__}. Inspect the service log.")
         raise
@@ -3357,6 +3363,63 @@ def instance_lock(root: Path):
         yield
 
 
+def check_saved_session(root: Path) -> None:
+    """Check the same first session as PyMax, without opening a network connection."""
+    if (root / ".max-login-required").exists():
+        raise RuntimeError("MAX LOGIN REQUIRED. Complete interactive login before deploying.")
+    folder = root / "session_cache"
+    path = folder / "session.db"
+    if folder.is_symlink() or path.is_symlink() or not path.is_file():
+        raise RuntimeError("Missing or unsafe MAX session. Check session_cache before restarting.")
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute(
+                "SELECT length(trim(token)) > 0 AND length(trim(device_id)) > 0 "
+                "FROM sessions LIMIT 1"
+            ).fetchone()
+    except sqlite3.Error:
+        raise RuntimeError("Cannot read MAX session. Inspect session_cache before restarting.") from None
+    if row != (1,):
+        raise RuntimeError("No saved MAX login. Interactive authorization may be required.")
+
+
+class MissingSession(RuntimeError):
+    pass
+
+
+def login_required(exc: Exception) -> bool:
+    from pymax import ApiError
+    from pymax.protocol import Opcode
+    return isinstance(exc, MissingSession) or (
+        isinstance(exc, ApiError) and exc.opcode == Opcode.LOGIN
+        and any(reason in (exc.error, exc.message) for reason in ("FAIL_LOGIN_TOKEN", "FAIL_LOGOUT_ALL"))
+    )
+
+
+async def start_max(client, root: Path):
+    try:
+        await client.start()
+    except Exception as exc:
+        # Mark before STOPPING=1: a legacy rollback could request SMS automatically.
+        if login_required(exc):
+            with contextlib.suppress(OSError):
+                (root / ".max-login-required").touch(mode=0o600, exist_ok=False)
+        raise
+
+
+class SavedSessionOnly:
+    """Prevent unattended SMS/2FA if the session disappears during startup or reconnect."""
+    async def authenticate(self, app):
+        raise MissingSession("MAX session missing. Log in interactively before starting the service.")
+
+
+def max_client(cfg, Client, ExtraConfig, *, interactive: bool):
+    return Client(phone=cfg.phone, work_dir=str(cfg.root / "session_cache"),
+                  extra_config=ExtraConfig(proxy=None, relogin=interactive),
+                  auth_flow=None if interactive else SavedSessionOnly())
+
+
 def prepare_directories(cfg: Config):
     for directory in (cfg.media, cfg.root / "session_cache", cfg.root / "dumps", cfg.errors, cfg.inbox):
         if directory.is_symlink():
@@ -3373,6 +3436,8 @@ def main():
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--init", action="store_true",
                          help="Create empty 3.5.x state; refuses existing DB; no SDK/network required")
+    actions.add_argument("--check-session", action="store_true",
+                         help="Check local PyMax session presence only, without contacting MAX")
     actions.add_argument("--check-config", action="store_true",
                          help="Validate configuration, SDK and curl; no DB access or network")
     actions.add_argument("--check", action="store_true",
@@ -3387,6 +3452,10 @@ def main():
     if args.confirm_legacy_bot and not args.upgrade_db:
         parser.error("--confirm-legacy-bot is only used with --upgrade-db")
     cfg = Config.load(args.config)
+    if args.check_session:
+        check_saved_session(cfg.root)
+        print("OK: saved MAX session found. Server validity was not tested.")
+        return 0
     if args.upgrade_db or args.compact_db:
         os.umask(0o077)
         with instance_lock(cfg.root):
@@ -3426,8 +3495,7 @@ def main():
         for key in list(os.environ):
             if key.lower().endswith("_proxy"):
                 del os.environ[key]
-        client = Client(phone=cfg.phone, work_dir=str(cfg.root / "session_cache"),
-                        extra_config=ExtraConfig(proxy=None))
+        client = max_client(cfg, Client, ExtraConfig, interactive=bool(sys.stdin and sys.stdin.isatty()))
         configure_logging(cfg)
         LOG.info("Starting Telemax %s", VERSION)
         if not cfg.allowed and not cfg.admins:

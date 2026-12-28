@@ -13,14 +13,14 @@ from pathlib import Path
 PROXY = "socks5h://127.0.0.1:11080"
 INDEX = "https://pypi.org/simple/"
 CA = "/etc/ssl/certs/ca-certificates.crt"
-PIP_VERSION = "26.3"
-SDK_VERSION = "2.5.0"
+PIP_VERSION = "26.3.1"
+SDK_VERSION = "2.5.1"
 SOCKS_WHEEL = "PySocks-1.7.1-py3-none-any.whl"
 SOCKS_URL = "https://files.pythonhosted.org/packages/8d/59/b4572118e098ac8e46e399a1dd0f2d85403ce8bbaad9ec79373ed6badaf9/" + SOCKS_WHEEL
 PINS = {
     SOCKS_WHEEL: "2725bd0a9925919b9b51739eea5f9e2bae91e83288108a9ad338b2e3a4435ee5",
-    f"pip-{PIP_VERSION}-py3-none-any.whl": "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13",
-    f"maxapi_python-{SDK_VERSION}-py3-none-any.whl": "20dcf9bfe658fd75434cc370f12c6a0114d85ee109309789c19174710cb8f479",
+    f"pip-{PIP_VERSION}-py3-none-any.whl": "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb",
+    f"maxapi_python-{SDK_VERSION}-py3-none-any.whl": "f13dbb8f76d3f1e2be2efc042400c840cb690720e48ef6ebc1663859501b131c",
 }
 
 

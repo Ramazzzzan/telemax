@@ -2,9 +2,9 @@
 
 Telemax — self-hosted MAX ↔ Telegram bridge for a personal MAX account, based on [PyMax](https://github.com/MaxApiTeam/PyMax).
 
-Current release: **3.5.11**  
+Current release: **3.5.12**  
 Database schema: **351**  
-Pinned SDK: **maxapi-python==2.5.0**
+Pinned SDK: **maxapi-python==2.5.1**
 
 Telemax mirrors MAX chats into Telegram forum topics, allows replies from Telegram back to MAX, keeps a durable SQLite queue, persists incoming MAX events before queue admission, maintains DLQ diagnostics, and supports additional MAX/Telegram mirror destinations.
 
@@ -22,7 +22,7 @@ Telemax mirrors MAX chats into Telegram forum topics, allows replies from Telegr
 - Best-effort PyMax version monitoring; SDK is never upgraded automatically.
 - Silent Telegram delivery for MAX system events.
 - One-time warning when a Telegram topic is not linked to MAX.
-- Native photo upload via upstream PyMax 2.5.0 (no Telemax monkey-patch).
+- Native photo upload via upstream PyMax 2.5.1 (no Telemax monkey-patch).
 - Optional forwarding of messages sent by the same MAX account from other MAX clients.
 - Additional per-chat fan-out through `MIRROR_RULES`:
   - MAX → another MAX chat using native forward;
@@ -40,7 +40,7 @@ Telemax does **not** guarantee exactly-once delivery. If an external API may hav
 - systemd
 - `curl`
 - SQLite
-- `maxapi-python==2.5.0`
+- `maxapi-python==2.5.1`
 - SOCKS5 proxy for Telegram API
 
 The production installation used by this project is normally:
@@ -325,7 +325,7 @@ message was already processed, Telemax suppresses that intra-chat repeat
 by the original chat/message ID (not by text). Forwards from other chats
 continue to work.
 
-PyMax 2.5.0 serializes native forward `link.messageId` as a string, while
+PyMax 2.5.1 serializes native forward `link.messageId` as a string, while
 MAX expects a number; Telemax 3.5.7 applies a narrowly scoped runtime
 compatibility patch to the forward payload. Explicit `proto.payload`
 validation errors are classified as rejected, not delivery-uncertain.
@@ -432,7 +432,7 @@ Unknown event codes are kept visible instead of guessing their meaning.
 
 # Telegram photo → MAX photo
 
-Telemax 3.5.6 uses native `pymax.Photo` from PyMax 2.5.0. Upstream now
+Telemax 3.5.12 uses native `pymax.Photo` from PyMax 2.5.1. Upstream now
 supports upload URLs without `photoIds` and reads the photo token from the
 upload response. The Telemax 3.5.5 monkey-patch has been removed. Existing
 retry/uncertain-delivery safeguards remain unchanged.
@@ -473,7 +473,7 @@ Do not commit databases, session data, inbox contents, media files, dumps or bac
 This installation uses:
 
 ```text
-/home/htpc/telemax_new    Git checkout / staging
+/home/htpc/distros/telemax   Git checkout / staging
 /home/htpc/telemax        production runtime
 ```
 
@@ -519,14 +519,22 @@ If `~/distros/telemax` already exists, skip `git clone`.
 builds a fresh venv with the SDK version pinned by the release, runs unit tests
 and config checks, stops `telemax.service`, backs up the production database
 and code, switches the venv and release files, validates state, then starts the service.
-It restores old code and venv on preflight/start failures.
+Startup failures normally restore the old code and venv. If MAX explicitly
+rejects the saved login, deploy stops the service and keeps the new code in place
+to avoid an automatic SMS request from the previous release. See `deployment.md`
+for interactive recovery and the optional joint update with TeleVK 0.1.7.
+
+Both dry-run and deploy check for a local PyMax login in `session_cache/session.db`
+before stopping the service. They cannot verify that MAX still accepts it.
+Unattended startup uses only the saved login. First login or reauthorization
+requires running Telemax in a terminal with the service stopped.
 
 On HTPC the dependency builder downloads all wheels from official PyPI through
 `TELEMAX_PIP_PROXY` (default `socks5h://127.0.0.1:11080`, WAN3). It ignores inherited
 pip/proxy/CA configuration, restricts Python sockets to that loopback proxy while
 downloading, and installs the collected wheels offline. A failed download never
-falls back to WAN1 or stops the working service. PyMax 2.5.0, PySocks 1.7.1 and pip
-26.3 have reviewed wheel SHA-256 pins; compatible transitive dependencies are
+falls back to WAN1 or stops the working service. PyMax 2.5.1, PySocks 1.7.1 and pip
+26.3.1 have reviewed wheel SHA-256 pins; compatible transitive dependencies are
 resolved anew. The deployed venv retains `requirements.installed.txt` and
 `wheels.sha256` (inventory, not a complete reproducible lock).
 
