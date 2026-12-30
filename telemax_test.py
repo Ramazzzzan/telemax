@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.12 regression tests. Run: python -m unittest -v telemax_test.
+"""Telemax 3.5.13 regression tests. Run: python -m unittest -v telemax_test.
 
 The core suite uses temporary SQLite databases, mocked external APIs and loopback
 HTTP only. No MAX or Telegram credentials are read. Optional SDK contract tests
@@ -262,6 +262,26 @@ class AsyncTests(BridgeFixture):
                 await self.store.accept_updates([{"update_id": 8, "message": self.tgmsg()}])
         self.assertEqual(await self.store.meta("tg_offset"), "")
         self.assertFalse(await self.store.read("SELECT * FROM tm_jobs"))
+
+    async def test_forward_metadata_context(self):
+        for kind_, route, source, expected_chat, expected_mid in (
+                ("to_tg", "100", 0, 100, 8),  # legacy saved descriptor
+                ("to_tg", "100", -200, -200, 3),
+                ("mirror_tg", "777", None, 100, 8)):
+            ctx = {"message_id": 8}
+            if kind_ == "mirror_tg":
+                ctx["source_chat_id"] = 100
+            data = {"context": ctx, "files": [{"source": "max", "type": "FILE",
+                    "chat_id": source, "message_id": 3, "file_id": 9,
+                    "kind": "document", "name": "report.pdf"}]}
+            job = {"id": 42, "kind": kind_, "route": route}
+            self.store.payload = AsyncMock()
+            self.bridge.downloads.fetch = AsyncMock()
+            await self.bridge.materialize(job, data)
+            self.client.get_file_by_id.assert_awaited_once_with(
+                chat_id=expected_chat, message_id=expected_mid, file_id=9)
+            self.client.get_file_by_id.reset_mock()
+            self.bridge.downloads.fetch.assert_awaited_once()
 
     async def test_missing_file_is_not_success(self):
         data = {"text": "", "files": [{"source": "max", "kind": "document", "path": str(self.cfg.media / "missing.bin")}]}

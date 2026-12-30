@@ -2,7 +2,7 @@
 
 Telemax — self-hosted MAX ↔ Telegram bridge for a personal MAX account, based on [PyMax](https://github.com/MaxApiTeam/PyMax).
 
-Current release: **3.5.12**  
+Current release: **3.5.13**  
 Database schema: **351**  
 Pinned SDK: **maxapi-python==2.5.1**
 

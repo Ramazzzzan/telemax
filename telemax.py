@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.12 — MAX <-> Telegram bridge.
+"""Telemax 3.5.13 — MAX <-> Telegram bridge.
 
 Python 3.10+; maxapi-python==2.5.1; curl; Linux.
 Configure constants.json, run --init once, then start normally.
@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
-VERSION = "3.5.12"
+VERSION = "3.5.13"
 MAX_FILE_CA_DOMAIN = "oneme.ru"
 MAX_FILE_CA_SHA256 = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 SCHEMA_VERSION = "351"  # Storage format, not application release number.
@@ -2073,7 +2073,7 @@ class Bridge:
 
         parts = independent_tg_parts(f"{header}\n{text}".strip(), normalized)
         system_event = silent_max_event(data)
-        context = {"time": data.get("time"), "time_unit": "ms",
+        context = {"time": data.get("time"), "time_unit": "ms", "source_chat_id": int(target),
                    "sender": data.get("sender"), "sender_name": name,
                    "message_id": data.get("id"), "recipient": title}
         specs: list[tuple[str, str, dict]] = []
@@ -2242,7 +2242,14 @@ class Bridge:
                 if typ in {"FILE", "VIDEO"}:
                     cid, mid = number(f.get("chat_id")), number(f.get("message_id"))
                     fid = number(f.get("file_id") if typ == "FILE" else f.get("video_id"))
-                    if cid is not None and mid is not None and fid is not None:
+                    # MAX may conceal a forwarded source (chatId=0). Use the
+                    # received message as a pair, including for saved DLQ jobs.
+                    if not cid or not mid:
+                        ctx = data.get("context") or {}
+                        cid = number(job.get("route") if job.get("kind") == "to_tg"
+                                     else ctx.get("source_chat_id"))
+                        mid = number(ctx.get("message_id"))
+                    if cid and mid and fid is not None:
                         try:
                             if typ == "FILE":
                                 info = await asyncio.wait_for(self.client.get_file_by_id(chat_id=cid, message_id=mid, file_id=fid), 30)
