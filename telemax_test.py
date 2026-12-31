@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.13 regression tests. Run: python -m unittest -v telemax_test.
+"""Telemax 3.5.14 regression tests. Run: python -m unittest -v telemax_test.
 
 The core suite uses temporary SQLite databases, mocked external APIs and loopback
 HTTP only. No MAX or Telegram credentials are read. Optional SDK contract tests
@@ -209,6 +209,99 @@ class BridgeFixture(unittest.IsolatedAsyncioTestCase):
 
     async def state(self, job):
         return (await self.store.read("SELECT * FROM tm_jobs WHERE id=?", (job["id"],)))[0]
+
+
+class VideoTests(BridgeFixture):
+    def message(self, mid):
+        return dict(tg_chat_id=-123, tg_thread_id=12, files=[
+            dict(source="max", type="VIDEO", kind="video", name="video.mp4",
+                 chat_id=mid, message_id=mid, video_id=42, token=str(mid),
+                 path=str(self.cfg.media / f"old_{mid}.mp4"))])
+
+    async def test_native_quality_and_cross_message_cache(self):
+        urls = ["https://cdn.test/" + str(x) for x in (1080, 720, 360)]
+        self.client.get_video_by_id = AsyncMock(return_value=NS(
+            url=urls[0], model_extra={"MP4_720": urls[1], "MP4_1080": urls[0],
+                                     "MP4_360": urls[2], "thumbnail": "https://cdn.test/no"}))
+        async def run(opts, timeout, part, limit):
+            options = dict(opts)
+            self.assertEqual(options["max-filesize"], 10000)
+            if options["url"] == urls[0]:
+                return 63, b"", 0
+            self.assertEqual(options["url"], urls[1])
+            Path(options["dump-header"]).write_text("HTTP/1.1 200 OK\\r\\nContent-Length: 4\\r\\n\\r\\n")
+            part.write_bytes(b"mp4!")
+            return 0, b"", 4
+        self.bridge.curl.run = AsyncMock(side_effect=run)
+        with patch("telemax.public_resolve", return_value=("cdn.test","8.8.8.8")):
+            data = self.message(1)
+            job = await self.job("mirror_tg", data)
+            await self.bridge.send_mirror_tg(job, data)
+            self.assertEqual(self.bridge.tg.call.await_args.args[0], "sendVideo")
+            self.assertEqual((await self.state(job))["state"], "done")
+            other = self.message(2)
+            reused, = await self.bridge.materialize(await self.job("mirror_tg", other), other)
+        self.assertEqual(str(reused), data["files"][0]["path"])
+        self.assertEqual(reused.read_bytes(), b"mp4!")
+        self.assertEqual(self.bridge.curl.run.await_count, 2)
+        self.client.get_video_by_id.assert_awaited_once()
+
+    async def test_video_conversion_cache_and_cancellation(self):
+        self.client.get_video_by_id = AsyncMock(return_value={"url":"https://cdn.test/video"})
+        async def fetch(url, path, *, media_type, video_source=False):
+            if not video_source:
+                raise app.TooLarge("oversized")
+            path.write_bytes(b"raw")
+        self.bridge.downloads.fetch = fetch
+        async def convert(src, out, budget):
+            self.assertEqual(src.read_bytes(), b"raw")
+            self.assertEqual(budget, 10000)
+            out.write_bytes(b"smaller")
+            return "h264_nvenc"
+        data = self.message(1)
+        job = await self.job("mirror_tg", data)
+        with patch("telemax.transcode_video", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.bridge.send_mirror_tg(job, data)
+        self.bridge.tg.call.assert_not_awaited()
+        self.assertFalse(list(self.cfg.media.iterdir()))
+        self.assertFalse(self.bridge.downloads.inflight)
+        with patch("telemax.transcode_video", side_effect=convert) as encode:
+            await self.bridge.send_mirror_tg(job, data)
+            other = self.message(2)
+            cached, = await self.bridge.materialize(await self.job("mirror_tg", other), other)
+            self.assertEqual(cached.read_bytes(), b"smaller")
+            self.assertEqual(list(self.cfg.media.iterdir()), [cached])
+            encode.assert_awaited_once()
+
+    async def test_no_large_source_for_tg_or_documents(self):
+        for kwargs in ({"telegram":True,"media_type":"video"},{"media_type":"document"}):
+            with self.assertRaises(Permanent):
+                await self.bridge.downloads.fetch("https://cdn.test", self.cfg.media / "bad",
+                                                  video_source=True, **kwargs)
+
+    async def test_short_or_muted_output_rejected(self):
+        dest = self.cfg.media / "out.mp4"
+        async def encode(*args, **kwargs):
+            dest.write_bytes(b"output")
+            return 0, b""
+        with patch("telemax.video_tool", side_effect=encode), patch(
+                "telemax.probe_video", side_effect=[(346, True), (120, True), (346, False),
+                                                    (100, True), (346, False)]):
+            with self.assertRaisesRegex(Permanent, "complete MAX video"):
+                await app.transcode_video(self.cfg.media / "in.mp4", dest, 47_000_000)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs FFmpeg")
+    async def test_real_vertical_mp4_with_audio(self):
+        src, dst = self.cfg.media / "src.mp4", self.cfg.media / "dst.mp4"
+        subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=240x426:r=25",
+                        "-f","lavfi","-i","sine=frequency=600","-t","2","-c:v","mpeg4",
+                        "-threads","1","-c:a","aac",str(src)], check=True)
+        codec = await app.transcode_video(src, dst, 180000)
+        self.assertIn(codec, ("h264_nvenc","libx264"))
+        self.assertLessEqual(dst.stat().st_size, 180000)
+        self.assertEqual(await app.probe_video(dst), (2.0, True))
+        print("Video smoke:", codec, dst.stat().st_size)
 
 
 class AsyncTests(BridgeFixture):
@@ -1141,6 +1234,12 @@ class SavedLoginContractTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(SDK_PRESENT, "maxapi-python is not installed; SDK checks require the service venv")
 class InstalledSDKTests(unittest.TestCase):
+    def test_video_request_keeps_lower_mp4_links(self):
+        from pymax.api.messages.service import VideoRequest
+        variants = {"MP4_360":"https://cdn.test/360", "MP4_720":"https://cdn.test/720"}
+        request = VideoRequest.model_validate(variants)
+        self.assertEqual(app.video_urls(request), [variants["MP4_720"], variants["MP4_360"]])
+
     def test_exact_version_and_media_exports(self):
         client, config, media, _ = app.load_sdk()
         self.assertEqual(importlib.metadata.version("maxapi-python"), "2.5.1")

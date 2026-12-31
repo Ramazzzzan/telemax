@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telemax 3.5.13 — MAX <-> Telegram bridge.
+"""Telemax 3.5.14 — MAX <-> Telegram bridge.
 
 Python 3.10+; maxapi-python==2.5.1; curl; Linux.
 Configure constants.json, run --init once, then start normally.
@@ -51,7 +51,10 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
-VERSION = "3.5.13"
+VERSION = "3.5.14"
+VIDEO_SOURCE_LIMIT = 512 * 1024**2
+VIDEO_SEND_LIMIT = 49 * 1024**2
+VIDEO_ENCODE_LIMIT = 47_000_000
 MAX_FILE_CA_DOMAIN = "oneme.ru"
 MAX_FILE_CA_SHA256 = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
 SCHEMA_VERSION = "351"  # Storage format, not application release number.
@@ -79,6 +82,10 @@ class Retry(Exception):
 
 class Permanent(Exception):
     pass
+
+
+class TooLarge(Permanent):
+    """Only this failure should trigger a smaller media rendition."""
 
 
 class Uncertain(Exception):
@@ -1259,7 +1266,7 @@ class Curl:
                         break
                     total += len(chunk)
                     if total > limit:
-                        raise Permanent("Download/API response exceeds configured size limit")
+                        raise TooLarge("Download/API response exceeds configured size limit")
                     if file:
                         write = asyncio.create_task(asyncio.to_thread(file.write, chunk))
                         try:
@@ -1493,6 +1500,8 @@ class Downloads:
         self.budget_lock = asyncio.Lock()
         self.reserved = 0
         self.inflight: set[Path] = set()
+        self.encoder = asyncio.Lock()
+        self.video_limit = min(cfg.max_file_bytes, VIDEO_SEND_LIMIT)
 
     @contextlib.asynccontextmanager
     async def reservation(self, path: Path, limit: int):
@@ -1528,9 +1537,17 @@ class Downloads:
             raise Retry("Insufficient free disk space", 120, count=False)
 
     async def fetch(self, url: str, path: Path, *, telegram=False,
-                    expected: int | None = None, media_type="document") -> Path:
+                    expected: int | None = None, media_type="document",
+                    video_source=False) -> Path:
         path = self.checked_path(path)
         limit = self.cfg.max_tg_download_bytes if telegram else self.cfg.max_file_bytes
+        if video_source and (telegram or media_type != "video"):
+            raise Permanent("Only MAX videos support temporary conversion inputs")
+        if not telegram and media_type == "video":
+            limit = (min(VIDEO_SOURCE_LIMIT, self.cfg.disk_limit - self.video_limit)
+                     if video_source else self.video_limit)
+            if limit <= 0:
+                raise Permanent("Insufficient configured disk budget for MAX video")
         if expected is not None and expected > limit:
             raise Permanent("File exceeds the configured/API download limit")
         async with self.lock:
@@ -1545,6 +1562,10 @@ class Downloads:
                     head = path.with_name(path.name + "." + uuid.uuid4().hex + ".headers")
                     try:
                         opts = self.curl.base(url, 300, self.cfg.proxy if telegram else None)
+                        if not telegram and media_type == "video":
+                            # Reject oversized Content-Length before downloading the body.
+                            # Curl.run also counts bytes for streams without a length.
+                            opts.append(("max-filesize", limit))
                         cafile = None
                         host, address = "api.telegram.org", None
                         if telegram:
@@ -1569,6 +1590,8 @@ class Downloads:
                                         opts + [("cacert", str(cafile))], 300, part, limit)
                         except (OSError, asyncio.TimeoutError) as exc:
                             raise Retry("Media transfer interrupted; partial file discarded") from exc
+                        if rc == 63 and not telegram and media_type == "video":
+                            raise TooLarge("MAX video exceeds download size limit")
                         if rc:
                             if rc == 60:
                                 endpoint = f"{host} ({address})" if address else host
@@ -1602,6 +1625,127 @@ class Downloads:
                         part.unlink(missing_ok=True)
                         head.unlink(missing_ok=True)
                 raise Permanent("Too many media redirects")
+
+    async def video(self, urls: list[str], path: Path, job_id: int):
+        path = self.checked_path(path)
+        oversized = []
+        failure = None
+        for rank, url in enumerate(urls, 1):
+            try:
+                await self.fetch(url, path, media_type="video")
+            except TooLarge:
+                oversized.append(url)
+            except Retry as exc:
+                if not exc.count:
+                    raise
+                failure = exc
+            else:
+                LOG.info("MAX video job=%s variant=%s bytes=%s", job_id, rank, path.stat().st_size)
+                return
+        if not oversized:
+            raise failure or Permanent("No playable MAX video")
+
+        # Serialize just the large downloads/encodes. Don't hold a download
+        # semaphore slot while awaiting another fetch or the encoder.
+        async with self.encoder:
+            if path.exists() and 0 < path.stat().st_size <= self.video_limit:
+                return
+            async with self.reservation(path, self.video_limit):
+                source = self.checked_path(self.cfg.media / (uuid.uuid4().hex + ".source.mp4"))
+                output = self.checked_path(self.cfg.media / (uuid.uuid4().hex + ".encode.mp4"))
+                try:
+                    for url in oversized:
+                        try:
+                            await self.fetch(url, source, media_type="video", video_source=True)
+                            break
+                        except TooLarge:
+                            continue
+                        except Retry as exc:
+                            if not exc.count:
+                                raise
+                            failure = exc
+                    else:
+                        raise failure or Permanent("All MAX variants exceed video input limit")
+                    codec = await transcode_video(source, output, min(self.video_limit, VIDEO_ENCODE_LIMIT))
+                    with output.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                    os.replace(output, path)
+                    fsync_dir(path.parent)
+                    LOG.info("MAX video job=%s encoder=%s bytes=%s", job_id, codec, path.stat().st_size)
+                finally:
+                    source.unlink(missing_ok=True)
+                    output.unlink(missing_ok=True)
+
+
+async def video_tool(program: str, *args: str, timeout: int) -> tuple[int, bytes]:
+    # No signed URLs, inherited credentials, network inputs or user playlists.
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            program, "-v", "error", "-protocol_whitelist", "file", "-f", "mov", *args,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+    except FileNotFoundError as exc:
+        raise Permanent("Large MAX videos require ffmpeg and ffprobe") from exc
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        return proc.returncode, stdout
+    except asyncio.TimeoutError as exc:
+        raise Retry("MAX video conversion timed out", 90) from exc
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.communicate()
+
+
+async def probe_video(path: Path) -> tuple[float, bool]:
+    code, data = await video_tool(
+        "ffprobe", "-show_entries", "stream=codec_type,duration:format=duration",
+        "-of", "json", "-i", str(path), timeout=30)
+    try:
+        meta = json.loads(data)
+        video = next(s for s in meta["streams"] if s["codec_type"] == "video")
+        duration = float(video.get("duration") or meta["format"]["duration"])
+        if code or not math.isfinite(duration) or duration <= 0:
+            raise ValueError
+        return duration, any(s["codec_type"] == "audio" for s in meta["streams"])
+    except (ValueError, KeyError, TypeError, StopIteration) as exc:
+        raise Permanent("Invalid or incomplete MAX video") from exc
+
+
+async def transcode_video(source: Path, output: Path, limit: int) -> str:
+    duration, audio = await probe_video(source)
+    # Reserve room for AAC, MP4 overhead and rate-control variation.
+    rate = min(4_000_000, int(limit * 8 * 0.94 / duration) - (96_000 if audio else 0))
+    if rate < 96_000:
+        raise Permanent("MAX video too long for the Telegram upload budget")
+    for codec, preset in (("h264_nvenc", "p4"), ("libx264", "veryfast")):
+        for factor in (1, 0.78):
+            output.unlink(missing_ok=True)
+            bitrate = int(rate * factor)
+            side = 1280 if bitrate >= 1_600_000 else (854 if bitrate >= 550_000 else 640)
+            scale = (f"scale=w='min(iw,{side})':h='min(ih,{side})':"
+                     "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1")
+            code, _ = await video_tool(
+                "ffmpeg", "-nostdin", "-xerror", "-threads", "2", "-i", str(source),
+                "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-map_chapters", "-1",
+                "-filter_threads", "2", "-vf", scale, "-pix_fmt", "yuv420p",
+                "-c:v", codec, "-preset", preset, "-threads", "2",
+                "-b:v", str(bitrate), "-maxrate", str(bitrate), "-bufsize", str(2 * bitrate),
+                "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart",
+                "-fs", str(limit), "-n", str(output), timeout=1200)
+            if code:
+                break
+            if not output.is_file() or not 0 < output.stat().st_size <= limit:
+                continue
+            # ffmpeg -fs may return success for a truncated output.
+            try:
+                actual, has_audio = await probe_video(output)
+            except Permanent:
+                continue
+            if abs(duration - actual) <= 0.25 and audio == has_audio:
+                return codec
+    raise Permanent("Could not encode a complete MAX video within the Telegram limit")
 
 
 def fsync_dir(path: Path):
@@ -1649,6 +1793,18 @@ def normalize_message(message: Any, *, inherited_chat=None, depth=0) -> dict:
 
 def own_message(message: dict, own_id: int | None) -> bool:
     return bool(message.get("out") or (own_id and number(message.get("sender")) == own_id))
+
+
+def video_urls(obj: Any) -> list[str]:
+    # PyMax 2.5.1 sets url to the largest stream and retains MP4_* extras.
+    fields = obj if isinstance(obj, dict) else getattr(obj, "model_extra", None) or {}
+    variants = []
+    for key, url in fields.items():
+        match = re.fullmatch(r"mp4_([1-9][0-9]{1,3})", str(key), re.I)
+        if match and isinstance(url, str) and url.startswith("https://"):
+            variants.append((int(match[1]), url))
+    ordered = [url for _, url in sorted(variants, reverse=True)]
+    return list(dict.fromkeys(ordered or candidate_urls(obj)))[:12]
 
 
 def candidate_urls(obj: Any) -> list[str]:
@@ -2200,6 +2356,18 @@ class Bridge:
                 raise Permanent(f"Unsupported MAX attachment type: {f['unsupported']}")
             if f.get("source") not in {"max", "telegram", "legacy"}:
                 raise Permanent("Unsupported media source; descriptor retained")
+            video = f["source"] == "max" and f.get("type") == "VIDEO"
+            vid = number(f.get("video_id")) if video else None
+            if vid and self.own_id and ("path" not in f or
+                                       not self.downloads.checked_path(f["path"]).is_file()):
+                # The same video may arrive from several chats, with different
+                # message ids and tokens. Preserve any already materialized file.
+                identity = jdump(["video-v1", self.own_id, vid, self.downloads.video_limit])
+                digest = hashlib.sha256(identity.encode()).hexdigest()[:32]
+                shared = str(self.cfg.media / f"max_video_{digest}.mp4")
+                if f.get("path") != shared:
+                    f["path"] = shared
+                    await self.store.payload(job, data)
             if "path" not in f:
                 if f.get("source") == "max" and f.get("chat_id") is not None and f.get("message_id") is not None:
                     identity = {k: f.get(k) for k in
@@ -2216,6 +2384,8 @@ class Bridge:
                 size = path.stat().st_size
                 limit = (self.cfg.max_tg_download_bytes if f["source"] == "telegram"
                          else self.cfg.max_file_bytes)
+                if video:
+                    limit = self.downloads.video_limit
                 if size > limit:
                     raise Permanent("Local attachment exceeds configured size limit")
                 expected = number(f.get("size")) if f["source"] == "telegram" else None
@@ -2255,13 +2425,16 @@ class Bridge:
                                 info = await asyncio.wait_for(self.client.get_file_by_id(chat_id=cid, message_id=mid, file_id=fid), 30)
                             else:
                                 info = await asyncio.wait_for(self.client.get_video_by_id(cid, mid, fid), 30)
-                            urls = candidate_urls(info)
+                            urls = video_urls(info) if video else candidate_urls(info)
                         except Exception as exc:
                             raise Retry(f"MAX file metadata request failed ({type(exc).__name__})") from exc
-                urls = urls or candidate_urls(f)
+                urls = urls or (video_urls(f) if video else candidate_urls(f))
                 if not urls:
                     raise Permanent("No supported download URL/context in MAX attachment; descriptor retained")
-                await self.downloads.fetch(urls[0], path, media_type=f["kind"])
+                if video:
+                    await self.downloads.video(urls, path, job["id"])
+                else:
+                    await self.downloads.fetch(urls[0], path, media_type=f["kind"])
             paths.append(path)
         return paths
 

@@ -2,7 +2,14 @@
 
 Telemax — self-hosted MAX ↔ Telegram bridge for a personal MAX account, based on [PyMax](https://github.com/MaxApiTeam/PyMax).
 
-Current release: **3.5.13**  
+Current release: **3.5.14**
+
+MAX video delivery tries the advertised MP4 renditions from highest to lowest
+quality. If all usable files exceed the upload limit, local FFmpeg and ffprobe
+convert a temporary input (up to 512 MiB) to H.264/AAC, targeting at most
+47,000,000 bytes. NVENC is preferred, with libx264 fallback. The account and
+video ID identify the cached MP4 across forwards. Reuse does not suppress
+separate delivery jobs. No changes to the queue schema or SDK are needed.
 Database schema: **351**  
 Pinned SDK: **maxapi-python==2.5.1**
 
@@ -192,7 +199,7 @@ For this HTPC, `127.0.0.1:11080` is the local SOCKS5 forwarder to the USB/WAN3 n
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |
-| `MAX_MEDIA_MB` | `49` | Maximum accepted MAX media size. |
+| `MAX_MEDIA_MB` | `49` | MAX attachment limit in MiB. For videos this limits the final file (at most 49 MiB), not temporary conversion input. |
 | `TG_DOWNLOAD_MB` | `20` | Telegram download limit used by Telemax; capped at 20 MiB. |
 | `MEDIA_DISK_LIMIT_MB` | `2048` | Media working-area disk budget. |
 | `MIN_FREE_MB` | `256` | Minimum free disk reserve. |
